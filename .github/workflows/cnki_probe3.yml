@@ -1,0 +1,146 @@
+name: CNKI insecure-cert node probe
+
+on:
+  pull_request:
+    paths:
+      - 'cnki_probe3_trigger.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install
+        run: |
+          pip install selenium requests beautifulsoup4 pypdf
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq poppler-utils
+          mkdir -p /tmp/downloads
+      - name: Load signed CNKI pages with certificate workaround
+        run: |
+          cat > /tmp/probe5.py <<'PY'
+          import json, re, time, warnings
+          from pathlib import Path
+          from urllib.parse import urljoin
+          import requests
+          from bs4 import BeautifulSoup
+          from selenium import webdriver
+          from selenium.webdriver.common.by import By
+          from selenium.webdriver.chrome.options import Options
+          from urllib3.exceptions import InsecureRequestWarning
+          warnings.simplefilter('ignore', InsecureRequestWarning)
+
+          PAPERS=[
+            ('TMZ','曲美他嗪预处理对大鼠心肌缺血再灌注损伤的保护作用','57e5654cda2c594ca17ed3aa48964c36'),
+            ('QBT','青砖茶水提物对高脂饮食诱导的小鼠肥胖及氧化应激的作用及机制研究','690ec2cc1e3f24c77c00010e679cfd8c')]
+          OUT=Path('/tmp/downloads')
+          API='https://bmjj.cbpt.cnki.net/portal/journal/portal/journal/api/getChinesDownloadInfoByEnglishPaper?contentId={}'
+          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36'
+          STAT=re.compile(r'SPSS|统计学|统计分析|GraphPad|Prism|SAS|Stata|软件',re.I)
+
+          def save(name,data,binary=False):
+            p=OUT/name
+            if binary: p.write_bytes(data)
+            else: p.write_text(data or '',encoding='utf-8',errors='replace')
+            print('SAVED',p,p.stat().st_size)
+            return p
+
+          def contexts(label,text):
+            lines=(text or '').splitlines(); hits=[i for i,x in enumerate(lines) if STAT.search(x)]
+            print('STAT_HITS',label,len(hits))
+            for i in hits[:80]: print('---',label,i+1,'---\n'+'\n'.join(lines[max(0,i-6):min(len(lines),i+10)]))
+
+          ps=requests.Session(); ps.headers.update({'User-Agent':UA,'Referer':'https://bmjj.cbpt.cnki.net/','Origin':'https://bmjj.cbpt.cnki.net','X-Requested-With':'XMLHttpRequest'})
+          ps.get('https://bmjj.cbpt.cnki.net/portal/journal/portal/client/index',timeout=45)
+          nodes={}
+          for key,title,cid in PAPERS:
+            for attempt in range(1,8):
+              try:
+                r=ps.post(API.format(cid),timeout=60)
+                print('PORTAL_API',key,attempt,r.status_code,r.text[:1000])
+                if r.status_code==200 and r.json().get('data'):
+                  data=r.json()['data']; nodes[key]=data.get('cnkiNodeUrl') or data.get('htmlUrl'); save(f'{key}_portal.json',json.dumps(r.json(),ensure_ascii=False,indent=2)); break
+              except Exception as e: print('PORTAL_API_ERR',key,attempt,repr(e))
+              time.sleep(2)
+
+          opts=Options(); opts.add_argument('--headless=new'); opts.add_argument('--no-sandbox'); opts.add_argument('--disable-dev-shm-usage'); opts.add_argument('--window-size=1800,1400'); opts.add_argument('--ignore-certificate-errors'); opts.add_argument('--allow-insecure-localhost'); opts.set_capability('acceptInsecureCerts',True); opts.set_capability('goog:loggingPrefs',{'performance':'ALL','browser':'ALL'}); opts.add_experimental_option('prefs',{'download.default_directory':str(OUT),'download.prompt_for_download':False,'plugins.always_open_pdf_externally':True})
+          d=webdriver.Chrome(options=opts); d.execute_cdp_cmd('Network.enable',{})
+
+          def sess():
+            s=requests.Session(); s.verify=False; s.headers.update({'User-Agent':d.execute_script('return navigator.userAgent'),'Referer':d.current_url})
+            for c in d.get_cookies(): s.cookies.set(c['name'],c['value'],domain=c.get('domain'),path=c.get('path','/'))
+            return s
+
+          def fetch_candidate(key,label,u):
+            if not u.startswith(('http://','https://')): return
+            try:
+              r=sess().get(u,timeout=90,allow_redirects=True,verify=False); ct=(r.headers.get('content-type') or '').lower(); print('FETCH',key,label,r.status_code,ct,len(r.content),r.url)
+              if r.status_code==200 and (r.content.startswith(b'%PDF') or 'application/pdf' in ct): save(f'{key}_{label}.pdf',r.content,True)
+              elif r.status_code==200:
+                save(f'{key}_{label}.html',r.text); contexts(f'{key}_{label}',BeautifulSoup(r.text,'html.parser').get_text('\n'))
+            except Exception as e: print('FETCH_ERR',key,label,repr(e))
+
+          try:
+            for key,title,cid in PAPERS:
+              node=nodes.get(key); print('\n###',key,title,node)
+              if not node: continue
+              d.get(node); time.sleep(12); print('PAGE',key,d.title,d.current_url)
+              body=d.find_element(By.TAG_NAME,'body').text; print('BODY_LEN',key,len(body)); print('BODY',key,body[:50000]); save(f'{key}_node.html',d.page_source); save(f'{key}_body.txt',body); contexts(key,body)
+              candidates=[]
+              for el in d.find_elements(By.XPATH,'//a|//button|//*[@onclick]'):
+                try:
+                  txt=' '.join((el.text or '').split()); href=el.get_attribute('href') or ''; onclick=el.get_attribute('onclick') or ''; outer=el.get_attribute('outerHTML') or ''; hay=txt+' '+href+' '+onclick+' '+outer
+                  if re.search(r'PDF|CAJ|下载|全文|HTML|阅读|download|fulltext|read',hay,re.I):
+                    print('ELEMENT',key,repr(txt),href,onclick,outer[:3000]);
+                    if href.startswith(('http://','https://')): candidates.append(href)
+                except: pass
+              src=d.page_source
+              for p in [r'(?:filename|dbcode|dbname|fileName|tableName|downloadUrl|pdfUrl)[^\n<]{0,400}',r'.{0,200}(?:PDF下载|CAJ下载|HTML阅读|全文阅读|download|fulltext).{0,700}']:
+                print('PATTERN',key,json.dumps(re.findall(p,src,re.I|re.S)[:100],ensure_ascii=False)[:40000])
+              candidates += [u.replace('&amp;','&') for u in re.findall(r'https?://[^\"\'<>\s]+',src) if re.search(r'pdf|download|kcms|file|article',u,re.I)]
+
+              clickables=[]
+              for xp in ["//*[contains(normalize-space(.),'PDF下载')]","//*[contains(normalize-space(.),'CAJ下载')]","//*[contains(normalize-space(.),'HTML阅读')]","//*[contains(normalize-space(.),'全文阅读')]","//*[normalize-space(.)='全文']","//*[contains(normalize-space(.),'在线阅读')]"]:
+                for el in d.find_elements(By.XPATH,xp):
+                  if el not in clickables: clickables.append(el)
+              print('CLICKABLE',key,len(clickables))
+              for i,el in enumerate(clickables[:15]):
+                try:
+                  before=set(d.window_handles); print('CLICK',key,i,repr(el.text),el.get_attribute('outerHTML')[:2500]); d.execute_script('arguments[0].click()',el); time.sleep(7); after=set(d.window_handles); new=list(after-before)
+                  if new:
+                    d.switch_to.window(new[0]); time.sleep(7); print('NEW',key,i,d.title,d.current_url); nb=d.find_element(By.TAG_NAME,'body').text; print('NEW_BODY',nb[:40000]); save(f'{key}_click_{i}.html',d.page_source); candidates.append(d.current_url); d.close(); d.switch_to.window(list(before)[0])
+                  else:
+                    cb=d.find_element(By.TAG_NAME,'body').text; print('SAME',key,i,d.title,d.current_url,len(cb)); contexts(f'{key}_click_{i}',cb); save(f'{key}_same_{i}.html',d.page_source)
+                except Exception as e: print('CLICK_ERR',key,i,repr(e))
+
+              logs=d.get_log('performance')
+              for item in logs:
+                try:
+                  m=json.loads(item['message'])['message']
+                  if m['method']=='Network.responseReceived':
+                    resp=m['params']['response']; u=resp['url']
+                    if re.search(r'pdf|download|fulltext|article|kcms|file',u,re.I) or 'json' in resp.get('mimeType','').lower(): print('NET',key,resp.get('status'),resp.get('mimeType'),u); candidates.append(u)
+                except: pass
+              for i,u in enumerate(dict.fromkeys(candidates)): fetch_candidate(key,f'candidate_{i}',u)
+          finally: d.quit()
+          PY
+          python /tmp/probe5.py
+      - name: Extract PDF text
+        if: always()
+        run: |
+          shopt -s nullglob
+          for f in /tmp/downloads/*.pdf; do pdftotext -layout "$f" "$f.txt" || true; grep -inE -C 7 'SPSS|统计学|统计分析|GraphPad|Prism|SAS|Stata|软件' "$f.txt" || true; done
+          find /tmp/downloads -maxdepth 1 -type f -printf '%f %s bytes\n' | sort
+      - name: Upload outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cnki-cert-probe-output
+          path: /tmp/downloads
+          retention-days: 2
+          if-no-files-found: warn
