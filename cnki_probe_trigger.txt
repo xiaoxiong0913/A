@@ -1,0 +1,1 @@
+Trigger CNKI full-text retrieval probe for the two specified papers.
