@@ -1,0 +1,163 @@
+name: CNKI cache and legacy-link probe
+
+on:
+  pull_request:
+    paths:
+      - 'cnki_cache_probe_trigger.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          pip install requests beautifulsoup4 pypdf
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq poppler-utils
+          mkdir -p /tmp/cache-probe
+      - name: Probe public caches and legacy journal links
+        run: |
+          cat > /tmp/cache_probe.py <<'PY'
+          import json, re, time, urllib.parse
+          from pathlib import Path
+          import requests
+          from bs4 import BeautifulSoup
+
+          OUT=Path('/tmp/cache-probe')
+          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36'
+          S=requests.Session(); S.headers.update({'User-Agent':UA})
+          PAPERS=[
+            {'key':'TMZ','title':'曲美他嗪预处理对大鼠心肌缺血再灌注损伤的保护作用','issue':'http://bmjj.cbpt.cnki.net/WKD/WebPublication/wkTextContent.aspx?colType=4&st=04&yt=2018','code':'BMJJ201804002'},
+            {'key':'QBT','title':'青砖茶水提物对高脂饮食诱导的小鼠肥胖及氧化应激的作用及机制研究','issue':'http://bmjj.cbpt.cnki.net/WKD/WebPublication/wkTextContent.aspx?colType=4&st=02&yt=2019','code':'BMJJ201902002'},
+          ]
+          STAT=re.compile(r'SPSS|统计学|统计分析|GraphPad|Prism|SAS|Stata|软件',re.I)
+
+          def safe_name(s): return re.sub(r'[^A-Za-z0-9_.-]+','_',s)[:120]
+          def save(name,data,binary=False):
+            p=OUT/name
+            if binary: p.write_bytes(data)
+            else: p.write_text(data or '',encoding='utf-8',errors='replace')
+            print('SAVED',p.name,p.stat().st_size)
+            return p
+          def stat_context(label,text):
+            lines=(text or '').splitlines(); hits=[i for i,x in enumerate(lines) if STAT.search(x)]
+            print('STAT_HITS',label,len(hits))
+            for i in hits[:60]: print('---',label,i+1,'---\n'+'\n'.join(lines[max(0,i-6):min(len(lines),i+10)]))
+          def get(url,label,headers=None,timeout=90):
+            try:
+              r=S.get(url,headers=headers or {},timeout=timeout,allow_redirects=True)
+              ct=(r.headers.get('content-type') or '').lower()
+              print('GET',label,r.status_code,ct,len(r.content),r.url)
+              return r
+            except Exception as e:
+              print('GET_ERROR',label,url,repr(e)); return None
+          def inspect_response(key,label,r):
+            if not r: return []
+            ct=(r.headers.get('content-type') or '').lower(); urls=[]
+            if r.status_code==200 and (r.content.startswith(b'%PDF') or 'application/pdf' in ct):
+              save(f'{key}_{safe_name(label)}.pdf',r.content,True)
+              return []
+            text=r.text
+            save(f'{key}_{safe_name(label)}.txt',text)
+            plain=BeautifulSoup(text,'html.parser').get_text('\n') if '<' in text else text
+            stat_context(f'{key}_{label}',plain)
+            idx=plain.find(next((p['title'] for p in PAPERS if p['key']==key),''))
+            if idx>=0: print('TITLE_CONTEXT',key,label,plain[max(0,idx-3000):idx+12000])
+            for m in re.finditer(r'https?://[^\s\"\'<>\]\)]+',text): urls.append(m.group(0).replace('&amp;','&'))
+            soup=BeautifulSoup(text,'html.parser')
+            for a in soup.find_all('a'):
+              href=a.get('href') or ''; txt=' '.join(a.get_text(' ',strip=True).split())
+              if href: urls.append(urllib.parse.urljoin(r.url,href))
+              if re.search(r'在线阅读|下载|PDF|全文|read|download',txt+' '+href,re.I): print('LINK',key,label,repr(txt),urllib.parse.urljoin(r.url,href),a.get('onclick'),a.attrs)
+            return list(dict.fromkeys(urls))
+
+          all_candidates=[]
+          for p in PAPERS:
+            key,title,issue,code=p['key'],p['title'],p['issue'],p['code']
+            print('\n########',key,title,'########')
+            encoded_issue=urllib.parse.quote(issue,safe=':/?=&')
+            probes=[
+              ('jina_http','https://r.jina.ai/http://'+issue.removeprefix('http://')),
+              ('jina_https','https://r.jina.ai/https://'+issue.removeprefix('http://')),
+              ('google_translate','https://translate.google.com/translate?sl=auto&tl=zh-CN&u='+urllib.parse.quote(issue,safe='')),
+              ('allorigins','https://api.allorigins.win/raw?url='+urllib.parse.quote(issue,safe='')),
+              ('corsproxy','https://corsproxy.io/?url='+urllib.parse.quote(issue,safe='')),
+            ]
+            for label,url in probes:
+              r=get(url,key+'_'+label); urls=inspect_response(key,label,r); all_candidates += [(key,label,u) for u in urls]
+
+            # Internet Archive CDX and replay.
+            cdx_urls=[
+              'https://web.archive.org/cdx/search/cdx?url='+urllib.parse.quote(issue,safe='')+'&output=json&fl=timestamp,original,statuscode,mimetype,digest&filter=statuscode:200&collapse=digest',
+              'https://web.archive.org/cdx/search/cdx?url='+urllib.parse.quote('bmjj.cbpt.cnki.net/*'+code+'*',safe='')+'&output=json&fl=timestamp,original,statuscode,mimetype,digest&filter=statuscode:200&collapse=digest',
+              'https://web.archive.org/cdx/search/cdx?url='+urllib.parse.quote('publishmedia.cbpt.cnki.net/*'+code+'*',safe='')+'&output=json&fl=timestamp,original,statuscode,mimetype,digest&filter=statuscode:200&collapse=digest',
+            ]
+            for ci,cu in enumerate(cdx_urls):
+              r=get(cu,f'{key}_cdx_{ci}'); inspect_response(key,f'cdx_{ci}',r)
+              if r and r.status_code==200:
+                try:
+                  rows=r.json();
+                  for row in rows[1:]:
+                    ts,orig=row[0],row[1]
+                    replay=f'https://web.archive.org/web/{ts}id_/{orig}'
+                    rr=get(replay,f'{key}_wayback_{ci}_{ts}'); urls=inspect_response(key,f'wayback_{ci}_{ts}',rr); all_candidates += [(key,'wayback',u) for u in urls]
+                except Exception as e: print('CDX_PARSE_ERROR',key,ci,repr(e))
+
+            # Other public web archives.
+            archive_urls=[
+              'https://arquivo.pt/wayback/cdx?url='+urllib.parse.quote(issue,safe='')+'&output=json',
+              'https://arquivo.pt/textsearch?versionHistory='+urllib.parse.quote(issue,safe='')+'&maxItems=50',
+              'https://timetravel.mementoweb.org/api/json/'+issue,
+            ]
+            for ai,au in enumerate(archive_urls):
+              r=get(au,f'{key}_archive_{ai}'); urls=inspect_response(key,f'archive_{ai}',r); all_candidates += [(key,'archive',u) for u in urls]
+
+            # Legacy endpoints inferred from common CNKI journal-platform patterns.
+            legacy=[
+              f'http://bmjj.cbpt.cnki.net/WKD/WebPublication/paperDigest.aspx?paperID={code}',
+              f'http://bmjj.cbpt.cnki.net/WKD/WebPublication/paperDigest.aspx?filename={code}',
+              f'http://bmjj.cbpt.cnki.net/WKD/WebPublication/onlineRead.aspx?filename={code}',
+              f'http://bmjj.cbpt.cnki.net/WKD/WebPublication/ReadPaper.aspx?filename={code}',
+              f'http://bmjj.cbpt.cnki.net/WKD/WebPublication/download.aspx?filename={code}',
+              f'http://bmjj.cbpt.cnki.net/WKD/WebPublication/downloadPaper.aspx?filename={code}',
+              f'http://bmjj.cbpt.cnki.net/WKD/WebPublication/FileDownload.aspx?filename={code}',
+              f'https://publishmedia.cbpt.cnki.net/portal/media/download?filename={code}',
+            ]
+            for li,lu in enumerate(legacy):
+              r=get(lu,f'{key}_legacy_{li}',headers={'Referer':issue}); urls=inspect_response(key,f'legacy_{li}',r); all_candidates += [(key,'legacy',u) for u in urls]
+
+          # Fetch all promising URLs discovered from caches/pages.
+          seen=set()
+          for i,(key,src,u) in enumerate(all_candidates):
+            u=u.replace('\\u0026','&').replace('&amp;','&')
+            if u in seen or not u.startswith(('http://','https://')): continue
+            seen.add(u)
+            if not re.search(r'pdf|download|fulltext|read|paper|file|BMJJ',u,re.I): continue
+            r=get(u,f'{key}_candidate_{i}',headers={'Referer':'https://bmjj.cbpt.cnki.net/'}); inspect_response(key,f'candidate_{i}',r)
+          print('FINAL_FILES',[(x.name,x.stat().st_size) for x in OUT.glob('*')])
+          PY
+          python /tmp/cache_probe.py
+      - name: Extract any PDFs
+        if: always()
+        run: |
+          shopt -s nullglob
+          for f in /tmp/cache-probe/*.pdf; do
+            pdftotext -layout "$f" "$f.txt" || true
+            echo "===== $f ====="
+            grep -inE -C 8 'SPSS|统计学|统计分析|GraphPad|Prism|SAS|Stata|软件' "$f.txt" || true
+          done
+          find /tmp/cache-probe -maxdepth 1 -type f -printf '%f %s bytes\n' | sort
+      - name: Upload outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cnki-cache-probe-output
+          path: /tmp/cache-probe
+          retention-days: 2
+          if-no-files-found: warn
