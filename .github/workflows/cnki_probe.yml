@@ -1,0 +1,225 @@
+name: CNKI fulltext probe
+
+on:
+  pull_request:
+    paths:
+      - 'cnki_probe_trigger.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare environment
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests beautifulsoup4 selenium pypdf
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq poppler-utils
+          git clone --depth 1 https://github.com/LongMarching/cnki-search-skill.git /tmp/cnki-search-skill
+          mkdir -p /tmp/cnki-downloads /tmp/cnki-workspaces /tmp/portal-downloads
+
+      - name: Search, download and inspect full texts
+        env:
+          PYTHONIOENCODING: utf-8
+          CNKI_WORKSPACE_DIR: /tmp/cnki-workspaces
+          CNKI_DOWNLOAD_DIR: /tmp/cnki-downloads
+          CNKI_HTTP_TIMEOUT: '40'
+          CNKI_HTTP_DOWNLOAD_TIMEOUT: '90'
+        run: |
+          cat > /tmp/probe.py <<'PY'
+          import json, os, re, subprocess, sys, time
+          from pathlib import Path
+          from urllib.parse import urljoin
+          import requests
+          from bs4 import BeautifulSoup
+
+          CLI = '/tmp/cnki-search-skill/.claude/skills/cnki-search/run.py'
+          TITLES = [
+              ('曲美他嗪预处理对大鼠心肌缺血再灌注损伤的保护作用', 'https://bmjj.cbpt.cnki.net/portal/journal/portal/client/paper/57e5654cda2c594ca17ed3aa48964c36', 'BMJJ201804002', 'CJFD2018'),
+              ('青砖茶水提物对高脂饮食诱导的小鼠肥胖及氧化应激的作用及机制研究', 'https://bmjj.cbpt.cnki.net/portal/journal/portal/client/paper/690ec2cc1e3f24c77c00010e679cfd8c', 'BMJJ201902002', 'CJFD2019'),
+          ]
+
+          def run_json(args):
+              cmd = [sys.executable, CLI] + args
+              print('\n$ ' + ' '.join(cmd), flush=True)
+              p = subprocess.run(cmd, text=True, capture_output=True, timeout=240)
+              print('STDOUT:', p.stdout[:30000], flush=True)
+              print('STDERR:', p.stderr[:10000], flush=True)
+              try:
+                  return json.loads(p.stdout)
+              except Exception:
+                  return {'status':'parse_error','returncode':p.returncode,'stdout':p.stdout,'stderr':p.stderr}
+
+          def inspect_file(path, title):
+              path = Path(path)
+              print(f'\n=== DOWNLOADED FILE: {title} | {path} | {path.stat().st_size if path.exists() else 0} bytes ===')
+              if not path.exists(): return
+              text_path = path.with_suffix(path.suffix + '.txt')
+              if path.suffix.lower() == '.pdf':
+                  subprocess.run(['pdftotext','-layout',str(path),str(text_path)], check=False)
+              else:
+                  try:
+                      from pypdf import PdfReader
+                      r=PdfReader(str(path)); text_path.write_text('\n'.join((p.extract_text() or '') for p in r.pages), encoding='utf-8')
+                  except Exception as e:
+                      print('extract_error',repr(e)); return
+              if not text_path.exists(): return
+              txt=text_path.read_text(encoding='utf-8',errors='replace')
+              print('TEXT_LENGTH',len(txt))
+              lines=txt.splitlines()
+              keys=re.compile(r'SPSS|统计学|统计分析|GraphPad|Prism|SAS|Stata|软件',re.I)
+              hits=[]
+              for i,line in enumerate(lines):
+                  if keys.search(line):
+                      hits.append((i,line))
+              print('STATISTICS_HITS',len(hits))
+              for i,line in hits[:40]:
+                  lo=max(0,i-3); hi=min(len(lines),i+5)
+                  print(f'--- lines {lo+1}-{hi} ---')
+                  print('\n'.join(lines[lo:hi]))
+
+          def skill_attempt(title):
+              fields=json.dumps([{'field':'TI','value':title,'precision':'exact'}], ensure_ascii=False)
+              s=run_json(['search','--fields',fields,'--doc-type','journal','--pages','1-2','--output-limit','20','--return-fields','search_extended','--debug'])
+              if s.get('status')!='ok':
+                  return
+              ws=s.get('workspace_id'); run=s.get('run_id'); rows=s.get('rows') or []
+              exact=[r for r in rows if re.sub(r'\s+','',r.get('title',''))==re.sub(r'\s+','',title)]
+              cand=exact or rows[:3]
+              if not cand: return
+              ranks=[str(r.get('global_rank') or r.get('row_id')) for r in cand if r.get('global_rank') or r.get('row_id')]
+              if not ranks: return
+              run_json(['fetch_details','--workspace',ws,'--run',run,'--rows',','.join(ranks),'--return-fields','detail_full','--debug'])
+              d=run_json(['download','--workspace',ws,'--run',run,'--rows',','.join(ranks),'--format','pdf','--dir','/tmp/cnki-downloads','--return-fields','download_full','--debug'])
+              for r in d.get('rows') or []:
+                  if r.get('download_status')=='downloaded' and r.get('saved_to'):
+                      inspect_file(r['saved_to'], title)
+
+          def mirror_attempt(title, filename, dbname):
+              urls=[
+                  f'https://cnki.istiz.org.cn/kcms/detail/detail.aspx?dbcode=CJFD&dbname={dbname}&filename={filename}',
+                  f'https://cnkimirror.clcn.net.cn/kcms/detail/detail.aspx?dbcode=CJFD&dbname={dbname}&filename={filename}',
+                  f'http://www.cnki.com.cn/Article/CJFDTOTAL-{filename}.htm',
+              ]
+              sess=requests.Session(); sess.headers.update({'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36'})
+              for u in urls:
+                  print('\nMIRROR_GET',u)
+                  try:
+                      r=sess.get(u,timeout=45,allow_redirects=True)
+                      print('STATUS',r.status_code,'FINAL',r.url,'LEN',len(r.content),'TYPE',r.headers.get('content-type'))
+                      print(r.text[:1000] if 'text' in (r.headers.get('content-type') or '') else '')
+                      if r.status_code!=200: continue
+                      soup=BeautifulSoup(r.text,'html.parser')
+                      links=[]
+                      for a in soup.find_all('a'):
+                          href=a.get('href') or ''
+                          text=' '.join(a.get_text(' ',strip=True).split())
+                          if re.search(r'download|pdfdown|cajdown|PDF下载|CAJ下载',href+' '+text,re.I):
+                              links.append((text,urljoin(r.url,href)))
+                      print('DOWNLOAD_LINKS',links[:20])
+                      for label,du in links[:10]:
+                          print('TRY_DOWNLOAD',label,du)
+                          rr=sess.get(du,timeout=90,allow_redirects=True)
+                          ctype=(rr.headers.get('content-type') or '').lower()
+                          print('DL_STATUS',rr.status_code,'FINAL',rr.url,'LEN',len(rr.content),'TYPE',ctype)
+                          if rr.status_code==200 and (rr.content.startswith(b'%PDF') or 'application/pdf' in ctype):
+                              out=Path('/tmp/cnki-downloads')/(filename+'.pdf')
+                              out.write_bytes(rr.content); inspect_file(out,title); return True
+                  except Exception as e:
+                      print('MIRROR_ERROR',repr(e))
+              return False
+
+          def portal_requests_attempt(title, portal, filename):
+              print('\nPORTAL_REQUESTS',portal)
+              s=requests.Session(); s.headers.update({'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36'})
+              try:
+                  r=s.get(portal,timeout=45)
+                  print('STATUS',r.status_code,'LEN',len(r.content),'FINAL',r.url)
+                  Path('/tmp/'+filename+'_portal.html').write_bytes(r.content)
+                  soup=BeautifulSoup(r.text,'html.parser')
+                  candidates=[]
+                  for tag in soup.find_all(['a','script','iframe','source']):
+                      for attr in ('href','src','data-url','data-href','onclick'):
+                          v=tag.get(attr)
+                          if v and re.search(r'pdf|download|fulltext|paper',v,re.I): candidates.append((tag.name,attr,v))
+                  print('PORTAL_CANDIDATES',candidates[:80])
+                  scripts=[urljoin(r.url,x.get('src')) for x in soup.find_all('script') if x.get('src')]
+                  for su in scripts[:30]:
+                      try:
+                          js=s.get(su,timeout=30).text
+                          for m in re.finditer(r'.{0,120}(?:pdf|download|fulltext|fileUrl|paperDownload).{0,160}',js,re.I):
+                              snippet=m.group(0)
+                              if len(snippet)>20: print('JS_HIT',su,snippet[:400])
+                      except Exception as e: print('JS_ERROR',su,repr(e))
+              except Exception as e: print('PORTAL_ERROR',repr(e))
+
+          for title,portal,filename,dbname in TITLES:
+              print('\n\n############################')
+              print('TITLE:',title)
+              print('############################')
+              skill_attempt(title)
+              mirror_attempt(title,filename,dbname)
+              portal_requests_attempt(title,portal,filename)
+
+          print('\nALL_LOCAL_DOWNLOADS')
+          for p in Path('/tmp/cnki-downloads').glob('*'):
+              print(p,p.stat().st_size)
+          PY
+          python /tmp/probe.py
+
+      - name: Browser fallback on public journal portal
+        run: |
+          cat > /tmp/browser_probe.py <<'PY'
+          import json, os, re, time
+          from pathlib import Path
+          from selenium import webdriver
+          from selenium.webdriver.common.by import By
+          from selenium.webdriver.chrome.options import Options
+          from selenium.webdriver.common.action_chains import ActionChains
+
+          papers=[
+            ('TMZ','https://bmjj.cbpt.cnki.net/portal/journal/portal/client/paper/57e5654cda2c594ca17ed3aa48964c36'),
+            ('QBT','https://bmjj.cbpt.cnki.net/portal/journal/portal/client/paper/690ec2cc1e3f24c77c00010e679cfd8c')]
+          opts=Options(); opts.add_argument('--headless=new'); opts.add_argument('--no-sandbox'); opts.add_argument('--disable-dev-shm-usage'); opts.add_argument('--window-size=1600,1200')
+          opts.set_capability('goog:loggingPrefs', {'performance':'ALL','browser':'ALL'})
+          prefs={'download.default_directory':'/tmp/portal-downloads','download.prompt_for_download':False,'plugins.always_open_pdf_externally':True}
+          opts.add_experimental_option('prefs',prefs)
+          d=webdriver.Chrome(options=opts)
+          try:
+            for key,url in papers:
+              print('\nBROWSER',key,url)
+              d.get(url); time.sleep(6)
+              print('TITLE',d.title,'URL',d.current_url)
+              for el in d.find_elements(By.XPATH,"//*[contains(translate(normalize-space(.),'pdf','PDF'),'PDF') or contains(normalize-space(.),'下载本文') or contains(normalize-space(.),'中文数据')]")[:30]:
+                try:
+                  print('ELEMENT',el.tag_name,repr(el.text),el.get_attribute('href'),el.get_attribute('onclick'),el.get_attribute('class'))
+                except: pass
+              clicked=False
+              for xp in ["//*[normalize-space(text())='PDF']","//*[contains(normalize-space(text()),'下载本文')]","//*[contains(normalize-space(text()),'中文数据')]"]:
+                for el in d.find_elements(By.XPATH,xp):
+                  try:
+                    d.execute_script('arguments[0].click();',el); print('CLICKED',xp,repr(el.text)); clicked=True; time.sleep(5)
+                  except Exception as e: print('CLICK_ERROR',repr(e))
+              logs=d.get_log('performance')
+              urls=[]
+              for item in logs:
+                try:
+                  msg=json.loads(item['message'])['message']
+                  if msg['method']=='Network.responseReceived':
+                    u=msg['params']['response']['url']; mime=msg['params']['response'].get('mimeType','')
+                    if re.search(r'pdf|download|fulltext|file|paper',u,re.I) or 'pdf' in mime.lower(): urls.append((msg['params']['response']['status'],mime,u))
+                except: pass
+              print('NETWORK_CANDIDATES')
+              for x in urls[-100:]: print(x)
+              print('FILES',[(str(p),p.stat().st_size) for p in Path('/tmp/portal-downloads').glob('*')])
+          finally:
+            d.quit()
+          PY
+          python /tmp/browser_probe.py
