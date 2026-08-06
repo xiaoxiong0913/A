@@ -12,19 +12,21 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+
       - name: Install
         run: |
           pip install selenium requests beautifulsoup4 pypdf
           sudo apt-get update -qq
           sudo apt-get install -y -qq poppler-utils
           mkdir -p /tmp/downloads
-      - name: Probe exact PDF function and endpoints
+
+      - name: Probe exact PDF function and full-text endpoints
         run: |
-          cat > /tmp/probe2.py <<'PY'
-          import json, re, time, os
+          cat > /tmp/probe3.py <<'PY'
+          import json, re, time
           from pathlib import Path
           from urllib.parse import urljoin
           import requests
@@ -32,104 +34,204 @@ jobs:
           from selenium.webdriver.common.by import By
           from selenium.webdriver.chrome.options import Options
 
-          PAPERS=[
-            ('TMZ','57e5654cda2c594ca17ed3aa48964c36','https://bmjj.cbpt.cnki.net/portal/journal/portal/client/paper/57e5654cda2c594ca17ed3aa48964c36'),
-            ('QBT','690ec2cc1e3f24c77c00010e679cfd8c','https://bmjj.cbpt.cnki.net/portal/journal/portal/client/paper/690ec2cc1e3f24c77c00010e679cfd8c')]
+          PAPERS = [
+              ('TMZ', '57e5654cda2c594ca17ed3aa48964c36', 'https://bmjj.cbpt.cnki.net/portal/journal/portal/client/paper/57e5654cda2c594ca17ed3aa48964c36'),
+              ('QBT', '690ec2cc1e3f24c77c00010e679cfd8c', 'https://bmjj.cbpt.cnki.net/portal/journal/portal/client/paper/690ec2cc1e3f24c77c00010e679cfd8c'),
+          ]
+          OUT = Path('/tmp/downloads')
 
-          opts=Options(); opts.add_argument('--headless=new'); opts.add_argument('--no-sandbox'); opts.add_argument('--disable-dev-shm-usage'); opts.add_argument('--window-size=1600,1200')
-          opts.set_capability('goog:loggingPrefs', {'performance':'ALL','browser':'ALL'})
-          opts.add_experimental_option('prefs', {'download.default_directory':'/tmp/downloads','download.prompt_for_download':False,'plugins.always_open_pdf_externally':True})
-          d=webdriver.Chrome(options=opts)
+          opts = Options()
+          opts.add_argument('--headless=new')
+          opts.add_argument('--no-sandbox')
+          opts.add_argument('--disable-dev-shm-usage')
+          opts.add_argument('--window-size=1600,1200')
+          opts.set_capability('goog:loggingPrefs', {'performance': 'ALL', 'browser': 'ALL'})
+          opts.add_experimental_option('prefs', {
+              'download.default_directory': str(OUT),
+              'download.prompt_for_download': False,
+              'plugins.always_open_pdf_externally': True,
+          })
+          d = webdriver.Chrome(options=opts)
           d.execute_cdp_cmd('Network.enable', {})
 
-          def sess_from_driver():
-            s=requests.Session(); s.headers.update({'User-Agent':d.execute_script('return navigator.userAgent'),'Referer':d.current_url})
-            for c in d.get_cookies(): s.cookies.set(c['name'],c['value'],domain=c.get('domain'),path=c.get('path','/'))
-            return s
+          def session_from_driver():
+              s = requests.Session()
+              s.headers.update({
+                  'User-Agent': d.execute_script('return navigator.userAgent'),
+                  'Referer': d.current_url,
+                  'Origin': 'https://bmjj.cbpt.cnki.net',
+                  'X-Requested-With': 'XMLHttpRequest',
+              })
+              for c in d.get_cookies():
+                  s.cookies.set(c['name'], c['value'], domain=c.get('domain'), path=c.get('path', '/'))
+              return s
 
-          def print_response_bodies(logs):
-            seen=set()
-            for item in logs:
-              try:
-                msg=json.loads(item['message'])['message']
-                if msg['method']!='Network.responseReceived': continue
-                p=msg['params']; resp=p['response']; u=resp['url']; rid=p['requestId']; mime=resp.get('mimeType','')
-                if rid in seen: continue
-                if not re.search(r'pdf|download|special|paperVersion|ChinesDownload|contentId|file',u,re.I) and 'json' not in mime.lower(): continue
-                seen.add(rid)
-                print('RESPONSE',resp.get('status'),mime,u)
-                try:
-                  body=d.execute_cdp_cmd('Network.getResponseBody',{'requestId':rid})
-                  txt=body.get('body','')
-                  print('BODY',txt[:12000])
-                except Exception as e: print('BODY_ERROR',repr(e))
-              except Exception as e: pass
+          def browser_fetch(method, url):
+              script = """
+              const method = arguments[0], url = arguments[1], done = arguments[2];
+              fetch(url, {method: method, credentials: 'include', headers: {'X-Requested-With':'XMLHttpRequest'}})
+                .then(async r => done({status:r.status, url:r.url, contentType:r.headers.get('content-type'), body:await r.text()}))
+                .catch(e => done({error:String(e)}));
+              """
+              return d.execute_async_script(script, method, url)
 
-          def save_pdf_from_urls(s, urls, key):
-            for i,u in enumerate(dict.fromkeys(urls)):
+          def extract_stats(key, text, label):
+              p = OUT / f'{key}_{label}.txt'
+              p.write_text(text or '', encoding='utf-8', errors='replace')
+              print('SAVED_TEXT', p, p.stat().st_size)
+              lines = (text or '').splitlines()
+              patt = re.compile(r'SPSS|统计学|统计分析|GraphPad|Prism|SAS|Stata|软件', re.I)
+              hits = [i for i, line in enumerate(lines) if patt.search(line)]
+              print('STAT_HITS', key, label, len(hits))
+              for i in hits[:50]:
+                  print('---', key, label, i + 1, '---')
+                  print('\n'.join(lines[max(0, i-4):min(len(lines), i+7)]))
+
+          def save_candidate(key, url, sess, index):
               try:
-                r=s.get(u,timeout=90,allow_redirects=True)
-                ct=(r.headers.get('content-type') or '').lower()
-                print('FETCH_CANDIDATE',r.status_code,ct,len(r.content),r.url)
-                if r.status_code==200 and (r.content.startswith(b'%PDF') or 'application/pdf' in ct):
-                  p=Path('/tmp/downloads')/f'{key}_{i}.pdf'; p.write_bytes(r.content); print('SAVED_PDF',p,p.stat().st_size)
-              except Exception as e: print('FETCH_ERROR',u,repr(e))
+                  r = sess.get(url, timeout=90, allow_redirects=True)
+                  ct = (r.headers.get('content-type') or '').lower()
+                  print('FETCH_CANDIDATE', key, index, r.status_code, ct, len(r.content), r.url)
+                  if r.status_code == 200 and (r.content.startswith(b'%PDF') or 'application/pdf' in ct):
+                      p = OUT / f'{key}_{index}.pdf'
+                      p.write_bytes(r.content)
+                      print('SAVED_PDF', p, p.stat().st_size)
+                      return str(p)
+                  if r.status_code == 200 and ('text/html' in ct or 'text/plain' in ct or 'json' in ct):
+                      (OUT / f'{key}_candidate_{index}.txt').write_text(r.text, encoding='utf-8', errors='replace')
+              except Exception as exc:
+                  print('FETCH_ERROR', key, index, url, repr(exc))
+              return ''
 
           try:
-            for key,cid,url in PAPERS:
-              print('\n\n########',key,cid,'########')
-              d.get(url); time.sleep(8)
-              print('PAGE',d.title,d.current_url)
-              print('FUNCTION_SOURCE',d.execute_script("return typeof getSpecialPDFUrl==='function' ? getSpecialPDFUrl.toString() : 'MISSING'"))
-              print('OTHER_FUNCTIONS',d.execute_script("return Object.keys(window).filter(k=>/pdf|download/i.test(k)).slice(0,200)"))
+              for key, cid, page_url in PAPERS:
+                  print('\n\n########', key, cid, '########')
+                  d.get(page_url)
+                  time.sleep(8)
+                  original_window = d.current_window_handle
+                  print('PAGE', d.title, d.current_url)
 
-              scripts=d.execute_script("return Array.from(document.scripts).map(s=>s.src).filter(Boolean)")
-              print('SCRIPT_COUNT',len(scripts))
-              s=sess_from_driver()
-              for su in scripts:
-                try:
-                  txt=s.get(su,timeout=40).text
-                  if re.search(r'getSpecialPDFUrl|specialPDF|pdfDownload|downloadInfo',txt,re.I):
-                    print('SCRIPT_HIT_URL',su,'LEN',len(txt))
-                    for m in re.finditer(r'.{0,500}(?:getSpecialPDFUrl|specialPDF|pdfDownload|downloadInfo).{0,1000}',txt,re.I|re.S): print('SCRIPT_SNIP',m.group(0)[:4000])
-                except Exception as e: print('SCRIPT_FETCH_ERR',su,repr(e))
+                  for fn in ['getSpecialPDFUrl', 'downloadFullNew', 'downloadFull', 'downloadPDFAction', 'downloadPdfChinese']:
+                      source = d.execute_script(f"return typeof {fn} === 'function' ? {fn}.toString() : 'MISSING'")
+                      print('FUNCTION', fn, source[:15000])
 
-              # Directly inspect known same-origin JSON APIs.
-              for ep in [
-                f'/portal/journal/portal/journal/api/paperVersionSwitch/{cid}',
-                f'/portal/journal/portal/journal/api/getChinesDownloadInfoByEnglishPaper?contentId={cid}',
-              ]:
-                try:
-                  rr=s.get(urljoin(url,ep),timeout=40); print('API_DIRECT',rr.status_code,rr.url,rr.headers.get('content-type'),rr.text[:12000])
-                except Exception as e: print('API_DIRECT_ERR',ep,repr(e))
+                  api_url = f'https://bmjj.cbpt.cnki.net/portal/journal/portal/journal/api/getChinesDownloadInfoByEnglishPaper?contentId={cid}'
+                  result = browser_fetch('POST', api_url)
+                  print('BROWSER_POST_RESULT', json.dumps(result, ensure_ascii=False)[:30000])
+                  (OUT / f'{key}_download_api.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
 
-              # Clear logs, invoke the exact onclick function, then inspect popup/network/windows.
-              d.get_log('performance')
-              exact=d.find_elements(By.CSS_SELECTOR,"[onclick^='getSpecialPDFUrl']")
-              print('EXACT_LINKS',len(exact))
-              for el in exact:
-                print('EXACT',el.tag_name,repr(el.text),el.get_attribute('onclick'),el.get_attribute('outerHTML')[:2000])
-              if exact:
-                before=list(d.window_handles)
-                d.execute_script('arguments[0].click()',exact[0]); time.sleep(10)
-                print('WINDOWS_BEFORE_AFTER',before,d.window_handles,'CURRENT',d.current_url)
-                print('BODY_TEXT_AFTER',d.find_element(By.TAG_NAME,'body').text[-10000:])
-                print('POPUP_HTML',d.execute_script("return Array.from(document.querySelectorAll('.pdfDownloadLayer,.pdfbox,.layerEle_box,.list_down_box')).map(x=>x.outerHTML).join('\n---\n')")[:20000])
-                logs=d.get_log('performance'); print_response_bodies(logs)
-                # Gather every network URL and likely URL string in DOM.
-                net=[]
-                for item in logs:
+                  api_data = {}
                   try:
-                    msg=json.loads(item['message'])['message']
-                    if msg['method']=='Network.responseReceived': net.append(msg['params']['response']['url'])
-                  except: pass
-                dom=d.page_source
-                urls=re.findall(r'https?://[^\"\'<>\\s]+',dom)
-                candidates=[u for u in net+urls if re.search(r'pdf|download|file|special',u,re.I)]
-                print('URL_CANDIDATES',json.dumps(candidates[-200:],ensure_ascii=False,indent=2))
-                save_pdf_from_urls(sess_from_driver(),candidates,key)
-              print('DOWNLOAD_DIR',[(str(p),p.stat().st_size) for p in Path('/tmp/downloads').glob('*')])
+                      api_data = json.loads(result.get('body') or '{}')
+                  except Exception as exc:
+                      print('API_JSON_ERROR', repr(exc))
+                  data = api_data.get('data') or {}
+                  print('API_DATA', json.dumps(data, ensure_ascii=False, indent=2)[:30000])
+
+                  sess = session_from_driver()
+                  direct = sess.post(api_url, timeout=45)
+                  print('REQUESTS_POST', direct.status_code, direct.url, direct.headers.get('content-type'), direct.text[:30000])
+
+                  candidate_urls = []
+                  for field in ['pdfUrl', 'cnkiNodeUrl', 'downloadUrl', 'fileUrl', 'url']:
+                      value = data.get(field)
+                      if isinstance(value, str) and value.startswith(('http://', 'https://')):
+                          candidate_urls.append(value)
+                  for i, candidate in enumerate(candidate_urls):
+                      save_candidate(key, candidate, sess, f'api_{i}')
+
+                  # Invoke the site's own PDF handler and inspect the newly opened window.
+                  d.get_log('performance')
+                  handles_before = set(d.window_handles)
+                  exact = d.find_elements(By.CSS_SELECTOR, "[onclick^='getSpecialPDFUrl']")
+                  print('EXACT_LINKS', len(exact))
+                  if exact:
+                      print('EXACT_HTML', exact[0].get_attribute('outerHTML'))
+                      d.execute_script('arguments[0].click()', exact[0])
+                      time.sleep(10)
+                  handles_after = set(d.window_handles)
+                  print('WINDOW_HANDLES', list(handles_before), list(handles_after))
+                  new_handles = list(handles_after - handles_before)
+                  if new_handles:
+                      d.switch_to.window(new_handles[0])
+                      time.sleep(8)
+                      print('NEW_WINDOW', d.title, d.current_url)
+                      print('NEW_WINDOW_BODY', d.find_element(By.TAG_NAME, 'body').text[:30000])
+                      (OUT / f'{key}_new_window.html').write_text(d.page_source, encoding='utf-8', errors='replace')
+                      (OUT / f'{key}_new_window_url.txt').write_text(d.current_url, encoding='utf-8')
+                      candidate_urls.append(d.current_url)
+                      d.close()
+                      d.switch_to.window(original_window)
+
+                  logs = d.get_log('performance')
+                  net_urls = []
+                  for item in logs:
+                      try:
+                          msg = json.loads(item['message'])['message']
+                          if msg['method'] != 'Network.responseReceived':
+                              continue
+                          params = msg['params']
+                          response = params['response']
+                          u = response['url']
+                          net_urls.append(u)
+                          if re.search(r'pdf|download|special|paperVersion|ChinesDownload|contentId|file', u, re.I) or 'json' in response.get('mimeType','').lower():
+                              print('NETWORK_RESPONSE', response.get('status'), response.get('mimeType'), u)
+                              try:
+                                  body = d.execute_cdp_cmd('Network.getResponseBody', {'requestId': params['requestId']})
+                                  print('NETWORK_BODY', (body.get('body') or '')[:30000])
+                              except Exception as exc:
+                                  print('NETWORK_BODY_ERROR', repr(exc))
+                      except Exception:
+                          pass
+                  candidate_urls.extend([u for u in net_urls if re.search(r'pdf|download|file|kcms|cnki', u, re.I)])
+
+                  # Try the page's Full Text tab. Save DOM/body even when it is loaded dynamically.
+                  full_tabs = d.find_elements(By.XPATH, "//*[normalize-space(text())='全文']")
+                  print('FULL_TEXT_TABS', len(full_tabs))
+                  for idx, tab in enumerate(full_tabs[:5]):
+                      try:
+                          print('FULL_TAB_HTML', idx, tab.get_attribute('outerHTML'))
+                          d.execute_script('arguments[0].click()', tab)
+                          time.sleep(8)
+                          body = d.find_element(By.TAG_NAME, 'body').text
+                          print('FULL_TEXT_BODY_LENGTH', len(body))
+                          print('FULL_TEXT_BODY_TAIL', body[-30000:])
+                          (OUT / f'{key}_full_tab_{idx}.html').write_text(d.page_source, encoding='utf-8', errors='replace')
+                          extract_stats(key, body, f'full_tab_{idx}')
+                      except Exception as exc:
+                          print('FULL_TAB_ERROR', idx, repr(exc))
+
+                  # Fetch all URL candidates with the active browser cookies.
+                  sess = session_from_driver()
+                  seen = set()
+                  for i, candidate in enumerate(candidate_urls):
+                      if not candidate or candidate in seen:
+                          continue
+                      seen.add(candidate)
+                      save_candidate(key, candidate, sess, f'all_{i}')
+
+                  print('FILES_SO_FAR', [(p.name, p.stat().st_size) for p in OUT.glob('*')])
           finally:
-            d.quit()
+              d.quit()
           PY
-          python /tmp/probe2.py
+          python /tmp/probe3.py
+
+      - name: Extract text from any downloaded PDFs
+        if: always()
+        run: |
+          shopt -s nullglob
+          for f in /tmp/downloads/*.pdf; do
+            pdftotext -layout "$f" "$f.txt" || true
+            echo "===== $f ====="
+            grep -inE -C 5 'SPSS|统计学|统计分析|GraphPad|Prism|SAS|Stata|软件' "$f.txt" || true
+          done
+          find /tmp/downloads -maxdepth 1 -type f -printf '%f %s bytes\n' | sort
+
+      - name: Upload probe outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cnki-probe-output
+          path: /tmp/downloads
+          if-no-files-found: warn
+          retention-days: 2
