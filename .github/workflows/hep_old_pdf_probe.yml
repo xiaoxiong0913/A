@@ -1,0 +1,90 @@
+name: HEP old Bachu PDF probe
+
+on:
+  pull_request:
+    paths:
+      - 'hep_old_pdf_probe_trigger.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe HEP migrated archive
+        run: |
+          python - <<'PY'
+          import requests, re, json
+          from pathlib import Path
+          from bs4 import BeautifulSoup
+          out=Path('/tmp/hep'); out.mkdir(exist_ok=True)
+          s=requests.Session(); s.headers['User-Agent']='Mozilla/5.0'
+          urls=[]
+          for year,vol,issue,pages,key in [
+              (2019,2,2,[1,9],'QBT'),
+              (2018,1,4,[8],'TMZ'),
+          ]:
+              for p in pages:
+                  variants=[
+                    f'https://cjournal.hep.com.cn/2096-6113/CN/PDF/Y{year}/V{vol}/I{issue:02d}/{p}',
+                    f'https://cjournal.hep.com.cn/2096-6113/CN/PDF/Y{year}/V{vol}/I{issue}/{p}',
+                    f'https://cjournal.hep.com.cn/2096-6113/CN/PDF/{year}/{vol}/{issue:02d}/{p}',
+                    f'https://cjournal.hep.com.cn/2096-6113/CN/PDF/{year}/{vol}/{issue}/{p}',
+                    f'https://cjournal.hep.com.cn/2096-6113/CN/{year}/{vol}/{issue:02d}',
+                    f'https://cjournal.hep.com.cn/2096-6113/CN/{year}/{vol}/{issue}',
+                  ]
+                  urls.extend((key,u) for u in variants)
+          for key,u in urls:
+              try:
+                  r=s.get(u,timeout=40,allow_redirects=True)
+                  ct=(r.headers.get('content-type') or '').lower()
+                  print('URL',key,r.status_code,ct,len(r.content),r.url,u)
+                  name=re.sub(r'[^A-Za-z0-9]+','_',u)[-100:]
+                  if r.status_code==200 and (r.content.startswith(b'%PDF') or 'application/pdf' in ct):
+                      p=out/f'{key}_{name}.pdf'; p.write_bytes(r.content); print('SAVED_PDF',p,p.stat().st_size)
+                  else:
+                      (out/f'{key}_{name}.txt').write_text(r.text[:100000],encoding='utf-8',errors='replace')
+                      if r.status_code==200:
+                          text=BeautifulSoup(r.text,'html.parser').get_text(' ',strip=True)
+                          if '曲美他嗪预处理' in text or '青砖茶水提物' in text:
+                              print('TITLE_FOUND',key,u,text[:20000])
+              except Exception as e: print('ERR',key,u,repr(e))
+
+          # Probe journal-wide search pages and likely APIs.
+          queries=['曲美他嗪预处理对大鼠心肌缺血再灌注损伤的保护作用','青砖茶水提物对高脂饮食诱导的小鼠肥胖及氧化应激的作用及机制研究']
+          endpoints=[
+            'https://cjournal.hep.com.cn/2096-6113/CN/article/search?keyword={q}',
+            'https://cjournal.hep.com.cn/2096-6113/CN/search?keyword={q}',
+            'https://cjournal.hep.com.cn/2096-6113/CN/advsearch?title={q}',
+            'https://journal.hep.com.cn/hep/CN/article/search?keyword={q}',
+          ]
+          import urllib.parse
+          for qi,q in enumerate(queries):
+              for ei,e in enumerate(endpoints):
+                  u=e.format(q=urllib.parse.quote(q))
+                  try:
+                      r=s.get(u,timeout=40); print('SEARCH',qi,ei,r.status_code,r.headers.get('content-type'),len(r.content),r.url)
+                      (out/f'search_{qi}_{ei}.html').write_bytes(r.content)
+                      text=BeautifulSoup(r.text,'html.parser').get_text(' ',strip=True)
+                      if q in text: print('SEARCH_FOUND',qi,ei,text[:30000])
+                  except Exception as ex: print('SEARCH_ERR',qi,ei,repr(ex))
+          PY
+          find /tmp/hep -maxdepth 1 -type f -printf '%f %s bytes\n' | sort
+      - name: Extract PDFs
+        if: always()
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils
+          shopt -s nullglob
+          for f in /tmp/hep/*.pdf; do pdftotext -layout "$f" "$f.txt" || true; echo "==== $f ===="; grep -inE -C 8 'SPSS|统计学|统计分析|GraphPad|Prism|SAS|Stata|软件' "$f.txt" || true; done
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hep-old-pdf-probe
+          path: /tmp/hep
+          retention-days: 2
+          if-no-files-found: warn
