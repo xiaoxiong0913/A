@@ -12,7 +12,7 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -23,28 +23,81 @@ jobs:
           sudo apt-get install -y -qq poppler-utils
           mkdir -p /tmp/downloads
 
-      - name: Probe exact PDF function and full-text endpoints
+      - name: Retrieve CNKI node pages and inspect full text
         run: |
-          cat > /tmp/probe3.py <<'PY'
+          cat > /tmp/probe4.py <<'PY'
           import json, re, time
           from pathlib import Path
           from urllib.parse import urljoin
           import requests
+          from bs4 import BeautifulSoup
           from selenium import webdriver
           from selenium.webdriver.common.by import By
           from selenium.webdriver.chrome.options import Options
 
           PAPERS = [
-              ('TMZ', '57e5654cda2c594ca17ed3aa48964c36', 'https://bmjj.cbpt.cnki.net/portal/journal/portal/client/paper/57e5654cda2c594ca17ed3aa48964c36'),
-              ('QBT', '690ec2cc1e3f24c77c00010e679cfd8c', 'https://bmjj.cbpt.cnki.net/portal/journal/portal/client/paper/690ec2cc1e3f24c77c00010e679cfd8c'),
+              ('TMZ', '曲美他嗪预处理对大鼠心肌缺血再灌注损伤的保护作用', '57e5654cda2c594ca17ed3aa48964c36'),
+              ('QBT', '青砖茶水提物对高脂饮食诱导的小鼠肥胖及氧化应激的作用及机制研究', '690ec2cc1e3f24c77c00010e679cfd8c'),
           ]
           OUT = Path('/tmp/downloads')
+          PORTAL = 'https://bmjj.cbpt.cnki.net/portal/journal/portal/client/index'
+          API = 'https://bmjj.cbpt.cnki.net/portal/journal/portal/journal/api/getChinesDownloadInfoByEnglishPaper?contentId={}'
+          UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36'
+          STAT_RE = re.compile(r'SPSS|统计学|统计分析|GraphPad|Prism|SAS|Stata|软件', re.I)
+
+          def save_text(name, text):
+              p = OUT / name
+              p.write_text(text or '', encoding='utf-8', errors='replace')
+              print('SAVED', p.name, p.stat().st_size)
+              return p
+
+          def show_stat_context(label, text):
+              lines = (text or '').splitlines()
+              hits = [i for i, line in enumerate(lines) if STAT_RE.search(line)]
+              print('STAT_HITS', label, len(hits))
+              for i in hits[:60]:
+                  print('---STAT_CONTEXT', label, i + 1, '---')
+                  print('\n'.join(lines[max(0, i-5):min(len(lines), i+8)]))
+
+          # Get legitimate portal session and retrieve the CNKI node URL.
+          portal_session = requests.Session()
+          portal_session.headers.update({'User-Agent': UA, 'Referer': PORTAL, 'Origin': 'https://bmjj.cbpt.cnki.net', 'X-Requested-With': 'XMLHttpRequest'})
+          try:
+              r = portal_session.get(PORTAL, timeout=45)
+              print('PORTAL_SEED', r.status_code, len(r.content), r.url)
+          except Exception as exc:
+              print('PORTAL_SEED_ERROR', repr(exc))
+
+          node_urls = {}
+          for key, title, cid in PAPERS:
+              endpoint = API.format(cid)
+              payload = None
+              for attempt in range(1, 11):
+                  try:
+                      r = portal_session.post(endpoint, timeout=60)
+                      print('API_ATTEMPT', key, attempt, r.status_code, len(r.content), r.text[:1000])
+                      if r.status_code == 200:
+                          candidate = r.json()
+                          if candidate.get('success') and candidate.get('data'):
+                              payload = candidate
+                              break
+                  except Exception as exc:
+                      print('API_ERROR', key, attempt, repr(exc))
+                  time.sleep(3)
+              save_text(f'{key}_portal_api.json', json.dumps(payload or {}, ensure_ascii=False, indent=2))
+              if payload:
+                  data = payload.get('data') or {}
+                  print('API_DATA', key, json.dumps(data, ensure_ascii=False, indent=2))
+                  node = data.get('cnkiNodeUrl') or data.get('htmlUrl') or data.get('pdfUrl')
+                  if node:
+                      node_urls[key] = node
+                      save_text(f'{key}_node_url.txt', node)
 
           opts = Options()
           opts.add_argument('--headless=new')
           opts.add_argument('--no-sandbox')
           opts.add_argument('--disable-dev-shm-usage')
-          opts.add_argument('--window-size=1600,1200')
+          opts.add_argument('--window-size=1800,1400')
           opts.set_capability('goog:loggingPrefs', {'performance': 'ALL', 'browser': 'ALL'})
           opts.add_experimental_option('prefs', {
               'download.default_directory': str(OUT),
@@ -54,176 +107,171 @@ jobs:
           d = webdriver.Chrome(options=opts)
           d.execute_cdp_cmd('Network.enable', {})
 
-          def session_from_driver():
+          def browser_session():
               s = requests.Session()
-              s.headers.update({
-                  'User-Agent': d.execute_script('return navigator.userAgent'),
-                  'Referer': d.current_url,
-                  'Origin': 'https://bmjj.cbpt.cnki.net',
-                  'X-Requested-With': 'XMLHttpRequest',
-              })
+              s.headers.update({'User-Agent': d.execute_script('return navigator.userAgent'), 'Referer': d.current_url})
               for c in d.get_cookies():
                   s.cookies.set(c['name'], c['value'], domain=c.get('domain'), path=c.get('path', '/'))
               return s
 
-          def browser_fetch(method, url):
-              script = """
-              const method = arguments[0], url = arguments[1], done = arguments[2];
-              fetch(url, {method: method, credentials: 'include', headers: {'X-Requested-With':'XMLHttpRequest'}})
-                .then(async r => done({status:r.status, url:r.url, contentType:r.headers.get('content-type'), body:await r.text()}))
-                .catch(e => done({error:String(e)}));
-              """
-              return d.execute_async_script(script, method, url)
-
-          def extract_stats(key, text, label):
-              p = OUT / f'{key}_{label}.txt'
-              p.write_text(text or '', encoding='utf-8', errors='replace')
-              print('SAVED_TEXT', p, p.stat().st_size)
-              lines = (text or '').splitlines()
-              patt = re.compile(r'SPSS|统计学|统计分析|GraphPad|Prism|SAS|Stata|软件', re.I)
-              hits = [i for i, line in enumerate(lines) if patt.search(line)]
-              print('STAT_HITS', key, label, len(hits))
-              for i in hits[:50]:
-                  print('---', key, label, i + 1, '---')
-                  print('\n'.join(lines[max(0, i-4):min(len(lines), i+7)]))
-
-          def save_candidate(key, url, sess, index):
+          def try_fetch_url(key, label, url, sess):
+              if not url or not url.startswith(('http://', 'https://')):
+                  return
               try:
                   r = sess.get(url, timeout=90, allow_redirects=True)
                   ct = (r.headers.get('content-type') or '').lower()
-                  print('FETCH_CANDIDATE', key, index, r.status_code, ct, len(r.content), r.url)
+                  print('FETCH', key, label, r.status_code, ct, len(r.content), r.url)
                   if r.status_code == 200 and (r.content.startswith(b'%PDF') or 'application/pdf' in ct):
-                      p = OUT / f'{key}_{index}.pdf'
+                      p = OUT / f'{key}_{label}.pdf'
                       p.write_bytes(r.content)
-                      print('SAVED_PDF', p, p.stat().st_size)
-                      return str(p)
-                  if r.status_code == 200 and ('text/html' in ct or 'text/plain' in ct or 'json' in ct):
-                      (OUT / f'{key}_candidate_{index}.txt').write_text(r.text, encoding='utf-8', errors='replace')
+                      print('SAVED_PDF', p.name, p.stat().st_size)
+                  elif r.status_code == 200:
+                      text = r.text
+                      save_text(f'{key}_{label}.html', text)
+                      show_stat_context(f'{key}_{label}', BeautifulSoup(text, 'html.parser').get_text('\n'))
               except Exception as exc:
-                  print('FETCH_ERROR', key, index, url, repr(exc))
-              return ''
+                  print('FETCH_ERROR', key, label, repr(exc))
 
           try:
-              for key, cid, page_url in PAPERS:
-                  print('\n\n########', key, cid, '########')
-                  d.get(page_url)
-                  time.sleep(8)
-                  original_window = d.current_window_handle
-                  print('PAGE', d.title, d.current_url)
+              for key, title, cid in PAPERS:
+                  node = node_urls.get(key)
+                  print('\n\n######## NODE', key, title, '########')
+                  if not node:
+                      print('NO_NODE_URL', key)
+                      continue
+                  d.get(node)
+                  time.sleep(12)
+                  print('NODE_PAGE', key, d.title, d.current_url)
+                  body = d.find_element(By.TAG_NAME, 'body').text
+                  print('NODE_BODY_LENGTH', len(body))
+                  print('NODE_BODY', body[:40000])
+                  save_text(f'{key}_node_page.html', d.page_source)
+                  save_text(f'{key}_node_body.txt', body)
+                  show_stat_context(f'{key}_node_body', body)
 
-                  for fn in ['getSpecialPDFUrl', 'downloadFullNew', 'downloadFull', 'downloadPDFAction', 'downloadPdfChinese']:
-                      source = d.execute_script(f"return typeof {fn} === 'function' ? {fn}.toString() : 'MISSING'")
-                      print('FUNCTION', fn, source[:15000])
+                  # Inspect DOM links/buttons and inline handlers.
+                  candidates = []
+                  for el in d.find_elements(By.XPATH, "//a|//button"):
+                      try:
+                          text = ' '.join((el.text or '').split())
+                          href = el.get_attribute('href') or ''
+                          onclick = el.get_attribute('onclick') or ''
+                          outer = el.get_attribute('outerHTML') or ''
+                          hay = text + ' ' + href + ' ' + onclick + ' ' + outer
+                          if re.search(r'PDF|CAJ|下载|全文|HTML|阅读|download|fulltext|read', hay, re.I):
+                              print('ACTION_ELEMENT', key, repr(text), href, onclick, outer[:3000])
+                              if href.startswith(('http://', 'https://')):
+                                  candidates.append(href)
+                      except Exception:
+                          pass
 
-                  api_url = f'https://bmjj.cbpt.cnki.net/portal/journal/portal/journal/api/getChinesDownloadInfoByEnglishPaper?contentId={cid}'
-                  result = browser_fetch('POST', api_url)
-                  print('BROWSER_POST_RESULT', json.dumps(result, ensure_ascii=False)[:30000])
-                  (OUT / f'{key}_download_api.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+                  # Inspect scripts for download endpoints and document identifiers.
+                  source = d.page_source
+                  patterns = [
+                      r'https?://[^\"\'<>\s]+',
+                      r'(?:filename|dbcode|dbname|fileName|tableName|product|downloadUrl|pdfUrl)[^\n<]{0,300}',
+                      r'.{0,200}(?:PDF下载|CAJ下载|HTML阅读|download|fulltext).{0,500}',
+                  ]
+                  for pattern in patterns:
+                      matches = re.findall(pattern, source, re.I | re.S)
+                      print('SOURCE_PATTERN', key, pattern, json.dumps(matches[:100], ensure_ascii=False)[:30000])
+                  candidates.extend([u for u in re.findall(r'https?://[^\"\'<>\s]+', source) if re.search(r'pdf|download|kcms|file', u, re.I)])
 
-                  api_data = {}
-                  try:
-                      api_data = json.loads(result.get('body') or '{}')
-                  except Exception as exc:
-                      print('API_JSON_ERROR', repr(exc))
-                  data = api_data.get('data') or {}
-                  print('API_DATA', json.dumps(data, ensure_ascii=False, indent=2)[:30000])
+                  # Try detail/full-text variants of the signed node URL.
+                  for variant_name, variant in [
+                      ('detail_variant', node.replace('/article/abstract?', '/article/detail?')),
+                      ('fulltext_variant', node.replace('/article/abstract?', '/article/fulltext?')),
+                      ('html_variant', node.replace('/article/abstract?', '/article/html?')),
+                  ]:
+                      if variant != node:
+                          candidates.append(variant)
+                          try_fetch_url(key, variant_name, variant, browser_session())
 
-                  sess = session_from_driver()
-                  direct = sess.post(api_url, timeout=45)
-                  print('REQUESTS_POST', direct.status_code, direct.url, direct.headers.get('content-type'), direct.text[:30000])
+                  # Click plausible actions one at a time, observing new windows and body changes.
+                  clickable = []
+                  for xp in [
+                      "//*[contains(normalize-space(.),'PDF下载')]",
+                      "//*[contains(normalize-space(.),'CAJ下载')]",
+                      "//*[contains(normalize-space(.),'HTML阅读')]",
+                      "//*[contains(normalize-space(.),'全文阅读')]",
+                      "//*[normalize-space(.)='全文']",
+                      "//*[contains(normalize-space(.),'在线阅读')]",
+                  ]:
+                      for el in d.find_elements(By.XPATH, xp):
+                          if el not in clickable:
+                              clickable.append(el)
+                  print('CLICKABLE_COUNT', key, len(clickable))
+                  for idx, el in enumerate(clickable[:12]):
+                      try:
+                          handles_before = set(d.window_handles)
+                          print('CLICK_TRY', key, idx, repr(el.text), el.get_attribute('outerHTML')[:2000])
+                          d.execute_script('arguments[0].click()', el)
+                          time.sleep(7)
+                          handles_after = set(d.window_handles)
+                          new_handles = list(handles_after - handles_before)
+                          if new_handles:
+                              d.switch_to.window(new_handles[0])
+                              time.sleep(7)
+                              print('CLICK_NEW_WINDOW', key, idx, d.title, d.current_url)
+                              new_body = d.find_element(By.TAG_NAME, 'body').text
+                              print('CLICK_NEW_BODY', new_body[:30000])
+                              save_text(f'{key}_click_{idx}_window.html', d.page_source)
+                              candidates.append(d.current_url)
+                              d.close()
+                              d.switch_to.window(list(handles_before)[0])
+                          else:
+                              current_body = d.find_element(By.TAG_NAME, 'body').text
+                              print('CLICK_SAME_WINDOW', key, idx, d.title, d.current_url, len(current_body))
+                              show_stat_context(f'{key}_click_{idx}', current_body)
+                              save_text(f'{key}_click_{idx}_same.html', d.page_source)
+                      except Exception as exc:
+                          print('CLICK_ERROR', key, idx, repr(exc))
 
-                  candidate_urls = []
-                  for field in ['pdfUrl', 'cnkiNodeUrl', 'downloadUrl', 'fileUrl', 'url']:
-                      value = data.get(field)
-                      if isinstance(value, str) and value.startswith(('http://', 'https://')):
-                          candidate_urls.append(value)
-                  for i, candidate in enumerate(candidate_urls):
-                      save_candidate(key, candidate, sess, f'api_{i}')
-
-                  # Invoke the site's own PDF handler and inspect the newly opened window.
-                  d.get_log('performance')
-                  handles_before = set(d.window_handles)
-                  exact = d.find_elements(By.CSS_SELECTOR, "[onclick^='getSpecialPDFUrl']")
-                  print('EXACT_LINKS', len(exact))
-                  if exact:
-                      print('EXACT_HTML', exact[0].get_attribute('outerHTML'))
-                      d.execute_script('arguments[0].click()', exact[0])
-                      time.sleep(10)
-                  handles_after = set(d.window_handles)
-                  print('WINDOW_HANDLES', list(handles_before), list(handles_after))
-                  new_handles = list(handles_after - handles_before)
-                  if new_handles:
-                      d.switch_to.window(new_handles[0])
-                      time.sleep(8)
-                      print('NEW_WINDOW', d.title, d.current_url)
-                      print('NEW_WINDOW_BODY', d.find_element(By.TAG_NAME, 'body').text[:30000])
-                      (OUT / f'{key}_new_window.html').write_text(d.page_source, encoding='utf-8', errors='replace')
-                      (OUT / f'{key}_new_window_url.txt').write_text(d.current_url, encoding='utf-8')
-                      candidate_urls.append(d.current_url)
-                      d.close()
-                      d.switch_to.window(original_window)
-
+                  # Inspect network responses generated by the node page and clicks.
                   logs = d.get_log('performance')
-                  net_urls = []
                   for item in logs:
                       try:
                           msg = json.loads(item['message'])['message']
                           if msg['method'] != 'Network.responseReceived':
                               continue
-                          params = msg['params']
-                          response = params['response']
-                          u = response['url']
-                          net_urls.append(u)
-                          if re.search(r'pdf|download|special|paperVersion|ChinesDownload|contentId|file', u, re.I) or 'json' in response.get('mimeType','').lower():
-                              print('NETWORK_RESPONSE', response.get('status'), response.get('mimeType'), u)
+                          p = msg['params']
+                          resp = p['response']
+                          u = resp['url']
+                          if re.search(r'pdf|download|fulltext|article|kcms|file', u, re.I) or 'json' in resp.get('mimeType', '').lower():
+                              print('NETWORK', key, resp.get('status'), resp.get('mimeType'), u)
+                              candidates.append(u)
                               try:
-                                  body = d.execute_cdp_cmd('Network.getResponseBody', {'requestId': params['requestId']})
-                                  print('NETWORK_BODY', (body.get('body') or '')[:30000])
-                              except Exception as exc:
-                                  print('NETWORK_BODY_ERROR', repr(exc))
+                                  response_body = d.execute_cdp_cmd('Network.getResponseBody', {'requestId': p['requestId']}).get('body') or ''
+                                  if response_body:
+                                      print('NETWORK_BODY', key, u, response_body[:15000])
+                              except Exception:
+                                  pass
                       except Exception:
                           pass
-                  candidate_urls.extend([u for u in net_urls if re.search(r'pdf|download|file|kcms|cnki', u, re.I)])
 
-                  # Try the page's Full Text tab. Save DOM/body even when it is loaded dynamically.
-                  full_tabs = d.find_elements(By.XPATH, "//*[normalize-space(text())='全文']")
-                  print('FULL_TEXT_TABS', len(full_tabs))
-                  for idx, tab in enumerate(full_tabs[:5]):
-                      try:
-                          print('FULL_TAB_HTML', idx, tab.get_attribute('outerHTML'))
-                          d.execute_script('arguments[0].click()', tab)
-                          time.sleep(8)
-                          body = d.find_element(By.TAG_NAME, 'body').text
-                          print('FULL_TEXT_BODY_LENGTH', len(body))
-                          print('FULL_TEXT_BODY_TAIL', body[-30000:])
-                          (OUT / f'{key}_full_tab_{idx}.html').write_text(d.page_source, encoding='utf-8', errors='replace')
-                          extract_stats(key, body, f'full_tab_{idx}')
-                      except Exception as exc:
-                          print('FULL_TAB_ERROR', idx, repr(exc))
-
-                  # Fetch all URL candidates with the active browser cookies.
-                  sess = session_from_driver()
+                  # Request all concrete candidates using active legitimate cookies.
+                  sess = browser_session()
                   seen = set()
-                  for i, candidate in enumerate(candidate_urls):
-                      if not candidate or candidate in seen:
+                  for idx, candidate in enumerate(candidates):
+                      candidate = candidate.replace('&amp;', '&')
+                      if candidate in seen:
                           continue
                       seen.add(candidate)
-                      save_candidate(key, candidate, sess, f'all_{i}')
-
-                  print('FILES_SO_FAR', [(p.name, p.stat().st_size) for p in OUT.glob('*')])
+                      try_fetch_url(key, f'candidate_{idx}', candidate, sess)
+                  print('CURRENT_FILES', [(p.name, p.stat().st_size) for p in OUT.glob('*')])
           finally:
               d.quit()
           PY
-          python /tmp/probe3.py
+          python /tmp/probe4.py
 
-      - name: Extract text from any downloaded PDFs
+      - name: Extract statistics sections from downloaded PDFs
         if: always()
         run: |
           shopt -s nullglob
           for f in /tmp/downloads/*.pdf; do
             pdftotext -layout "$f" "$f.txt" || true
             echo "===== $f ====="
-            grep -inE -C 5 'SPSS|统计学|统计分析|GraphPad|Prism|SAS|Stata|软件' "$f.txt" || true
+            grep -inE -C 6 'SPSS|统计学|统计分析|GraphPad|Prism|SAS|Stata|软件' "$f.txt" || true
           done
           find /tmp/downloads -maxdepth 1 -type f -printf '%f %s bytes\n' | sort
 
