@@ -1,0 +1,201 @@
+name: Historic CNKI Common Crawl recovery
+
+on:
+  pull_request:
+    paths:
+      - 'cnki_historic_commoncrawl_trigger.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Recover historical journal pages
+        run: |
+          pip install requests beautifulsoup4
+          mkdir -p /tmp/historic-cnki
+          cat > /tmp/historic_cnki.py <<'PY'
+          import gzip, json, re, urllib.parse
+          from pathlib import Path
+          import requests
+          from bs4 import BeautifulSoup
+
+          OUT = Path('/tmp/historic-cnki')
+          S = requests.Session()
+          S.headers['User-Agent'] = 'Mozilla/5.0'
+          INDEXES = [
+              'CC-MAIN-2018-43','CC-MAIN-2018-47','CC-MAIN-2018-51',
+              'CC-MAIN-2019-04','CC-MAIN-2019-09','CC-MAIN-2019-13',
+              'CC-MAIN-2019-18','CC-MAIN-2019-22','CC-MAIN-2019-26',
+              'CC-MAIN-2019-30','CC-MAIN-2019-35','CC-MAIN-2019-39',
+              'CC-MAIN-2019-43','CC-MAIN-2019-47','CC-MAIN-2019-51',
+              'CC-MAIN-2020-05','CC-MAIN-2020-10'
+          ]
+          PAPERS = {
+              'TMZ': {
+                  'title': '曲美他嗪预处理对大鼠心肌缺血再灌注损伤的保护作用',
+                  'year':'2018','issue':'04','code':'BMJJ201804002',
+                  'exact': 'bmjj.cbpt.cnki.net/WKD/WebPublication/wkTextContent.aspx?colType=4&st=04&yt=2018'
+              },
+              'QBT': {
+                  'title': '青砖茶水提物对高脂饮食诱导的小鼠肥胖及氧化应激的作用及机制研究',
+                  'year':'2019','issue':'02','code':'BMJJ201902002',
+                  'exact': 'bmjj.cbpt.cnki.net/WKD/WebPublication/wkTextContent.aspx?colType=4&st=02&yt=2019'
+              },
+          }
+          STAT = re.compile(r'SPSS|统计学|统计分析|GraphPad|Prism|SAS|Stata|软件', re.I)
+          TARGET_TITLE = re.compile('|'.join(re.escape(p['title']) for p in PAPERS.values()))
+
+          def save(name, data, binary=False):
+              path = OUT / name
+              if binary:
+                  path.write_bytes(data)
+              else:
+                  path.write_text(data or '', encoding='utf-8', errors='replace')
+              print('SAVED', path.name, path.stat().st_size)
+              return path
+
+          def print_context(label, text):
+              lines = (text or '').splitlines()
+              hits = [i for i, line in enumerate(lines) if STAT.search(line)]
+              print('STAT_HITS', label, len(hits))
+              for i in hits[:80]:
+                  print('---STAT', label, i+1, '---')
+                  print('\n'.join(lines[max(0,i-7):min(len(lines),i+11)]))
+
+          def query(index, pattern, label):
+              endpoint = f'https://index.commoncrawl.org/{index}-index'
+              try:
+                  response = S.get(endpoint, params={'url':pattern,'output':'json','filter':'status:200'}, timeout=30)
+                  print('QUERY', index, label, response.status_code, len(response.content), response.url)
+                  if response.status_code != 200:
+                      return []
+                  rows=[]
+                  for line in response.text.splitlines():
+                      try: rows.append(json.loads(line))
+                      except Exception: pass
+                  return rows
+              except Exception as exc:
+                  print('QUERY_ERROR', index, label, repr(exc))
+                  return []
+
+          records=[]
+          patterns=[]
+          for key,p in PAPERS.items():
+              patterns.extend([
+                  (key+'_exact', p['exact']),
+                  (key+'_https', 'https://'+p['exact']),
+                  (key+'_code_bmjj', f'bmjj.cbpt.cnki.net/*{p["code"]}*'),
+                  (key+'_code_media', f'publishmedia.cbpt.cnki.net/*{p["code"]}*'),
+              ])
+          # Broad listing patterns, but only in a few historically relevant indexes.
+          broad_indexes={'CC-MAIN-2018-51','CC-MAIN-2019-22','CC-MAIN-2019-26','CC-MAIN-2019-35','CC-MAIN-2019-51'}
+          for index in INDEXES:
+              for label,pattern in patterns:
+                  for row in query(index, pattern, label):
+                      row['_index']=index; row['_label']=label; records.append(row)
+              if index in broad_indexes:
+                  for label,pattern in [
+                      ('broad_issue','bmjj.cbpt.cnki.net/WKD/WebPublication/wkTextContent.aspx*'),
+                      ('broad_media','publishmedia.cbpt.cnki.net/*BMJJ*')
+                  ]:
+                      for row in query(index,pattern,label):
+                          u=row.get('url','')
+                          if any(x in u for x in ['yt=2018','yt=2019','BMJJ201804','BMJJ201902']):
+                              row['_index']=index; row['_label']=label; records.append(row)
+
+          unique={}
+          for row in records:
+              unique[(row.get('url'),row.get('digest'),row.get('timestamp'))]=row
+          records=list(unique.values())
+          print('TOTAL_RECORDS',len(records))
+          save('records.json',json.dumps(records,ensure_ascii=False,indent=2))
+
+          discovered=[]
+          def decode_body(raw):
+              try: raw=gzip.decompress(raw)
+              except Exception: pass
+              # WARC header then HTTP header then response body.
+              parts=raw.split(b'\r\n\r\n',2)
+              body=parts[2] if len(parts)>=3 else raw
+              for enc in ['utf-8','gb18030','gbk']:
+                  try: return body.decode(enc)
+                  except Exception: pass
+              return body.decode('utf-8',errors='replace')
+
+          for idx,row in enumerate(records[:180]):
+              try:
+                  start=int(row['offset']); length=int(row['length'])
+                  data_url='https://data.commoncrawl.org/'+row['filename']
+                  r=S.get(data_url,headers={'Range':f'bytes={start}-{start+length-1}'},timeout=75)
+                  print('WARC',idx,r.status_code,len(r.content),row.get('_index'),row.get('_label'),row.get('url'))
+                  if r.status_code not in (200,206): continue
+                  text=decode_body(r.content)
+                  name=f'{idx:03d}_{row.get("_index")}_{row.get("_label")}.html'.replace('/','_')
+                  save(name,text)
+                  plain=BeautifulSoup(text,'html.parser').get_text('\n')
+                  if TARGET_TITLE.search(plain):
+                      print('TARGET_TITLE_FOUND',idx,row.get('url'))
+                      print(plain[:60000])
+                  print_context(str(idx),plain)
+                  # Capture links and JS handlers around full-text/download actions.
+                  soup=BeautifulSoup(text,'html.parser')
+                  for tag in soup.find_all(['a','button','iframe','script']):
+                      href=tag.get('href') or tag.get('src') or ''
+                      onclick=tag.get('onclick') or ''
+                      label=' '.join(tag.get_text(' ',strip=True).split())
+                      hay=' '.join([label,href,onclick,str(tag.attrs)])
+                      if re.search(r'在线阅读|全文|下载|PDF|CAJ|download|read|fulltext',hay,re.I):
+                          print('ACTION',idx,repr(label),href,onclick,str(tag.attrs)[:3000])
+                          if href: discovered.append(urllib.parse.urljoin(row.get('url',''),href))
+                  for match in re.finditer(r'https?://[^\"\'<>\s]+',text):
+                      u=match.group(0).replace('&amp;','&')
+                      if re.search(r'pdf|download|read|fulltext|publishmedia|BMJJ',u,re.I): discovered.append(u)
+                  for match in re.finditer(r'.{0,300}(?:BMJJ201804|BMJJ201902|在线阅读|PDF下载|下载\s*\d+K|download|fulltext).{0,1000}',text,re.I|re.S):
+                      print('SNIPPET',idx,match.group(0)[:5000])
+              except Exception as exc:
+                  print('WARC_ERROR',idx,repr(exc))
+
+          # Fetch concrete public URLs recovered from historical pages.
+          seen=set()
+          for idx,url in enumerate(discovered):
+              url=url.replace('&amp;','&')
+              if not url.startswith(('http://','https://')) or url in seen: continue
+              seen.add(url)
+              try:
+                  r=S.get(url,timeout=90,allow_redirects=True)
+                  ct=(r.headers.get('content-type') or '').lower()
+                  print('RECOVERED_FETCH',idx,r.status_code,ct,len(r.content),r.url,url)
+                  if r.status_code==200 and (r.content.startswith(b'%PDF') or 'application/pdf' in ct):
+                      save(f'recovered_{idx}.pdf',r.content,True)
+                  elif r.status_code==200 and len(r.content)<3000000:
+                      save(f'recovered_{idx}.html',r.text)
+                      print_context(f'recovered_{idx}',BeautifulSoup(r.text,'html.parser').get_text('\n'))
+              except Exception as exc:
+                  print('RECOVERED_ERROR',idx,repr(exc))
+          PY
+          python /tmp/historic_cnki.py
+      - name: Extract any recovered PDFs
+        if: always()
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils
+          shopt -s nullglob
+          for f in /tmp/historic-cnki/*.pdf; do
+            pdftotext -layout "$f" "$f.txt" || true
+            echo "===== $f ====="
+            grep -inE -C 8 'SPSS|统计学|统计分析|GraphPad|Prism|SAS|Stata|软件' "$f.txt" || true
+          done
+          find /tmp/historic-cnki -maxdepth 1 -type f -printf '%f %s bytes\n' | sort
+      - name: Upload recovered material
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: historic-cnki-recovery
+          path: /tmp/historic-cnki
+          retention-days: 2
+          if-no-files-found: warn
