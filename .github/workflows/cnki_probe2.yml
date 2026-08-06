@@ -1,0 +1,135 @@
+name: CNKI PDF endpoint probe
+
+on:
+  pull_request:
+    paths:
+      - 'cnki_probe2_trigger.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install
+        run: |
+          pip install selenium requests beautifulsoup4 pypdf
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq poppler-utils
+          mkdir -p /tmp/downloads
+      - name: Probe exact PDF function and endpoints
+        run: |
+          cat > /tmp/probe2.py <<'PY'
+          import json, re, time, os
+          from pathlib import Path
+          from urllib.parse import urljoin
+          import requests
+          from selenium import webdriver
+          from selenium.webdriver.common.by import By
+          from selenium.webdriver.chrome.options import Options
+
+          PAPERS=[
+            ('TMZ','57e5654cda2c594ca17ed3aa48964c36','https://bmjj.cbpt.cnki.net/portal/journal/portal/client/paper/57e5654cda2c594ca17ed3aa48964c36'),
+            ('QBT','690ec2cc1e3f24c77c00010e679cfd8c','https://bmjj.cbpt.cnki.net/portal/journal/portal/client/paper/690ec2cc1e3f24c77c00010e679cfd8c')]
+
+          opts=Options(); opts.add_argument('--headless=new'); opts.add_argument('--no-sandbox'); opts.add_argument('--disable-dev-shm-usage'); opts.add_argument('--window-size=1600,1200')
+          opts.set_capability('goog:loggingPrefs', {'performance':'ALL','browser':'ALL'})
+          opts.add_experimental_option('prefs', {'download.default_directory':'/tmp/downloads','download.prompt_for_download':False,'plugins.always_open_pdf_externally':True})
+          d=webdriver.Chrome(options=opts)
+          d.execute_cdp_cmd('Network.enable', {})
+
+          def sess_from_driver():
+            s=requests.Session(); s.headers.update({'User-Agent':d.execute_script('return navigator.userAgent'),'Referer':d.current_url})
+            for c in d.get_cookies(): s.cookies.set(c['name'],c['value'],domain=c.get('domain'),path=c.get('path','/'))
+            return s
+
+          def print_response_bodies(logs):
+            seen=set()
+            for item in logs:
+              try:
+                msg=json.loads(item['message'])['message']
+                if msg['method']!='Network.responseReceived': continue
+                p=msg['params']; resp=p['response']; u=resp['url']; rid=p['requestId']; mime=resp.get('mimeType','')
+                if rid in seen: continue
+                if not re.search(r'pdf|download|special|paperVersion|ChinesDownload|contentId|file',u,re.I) and 'json' not in mime.lower(): continue
+                seen.add(rid)
+                print('RESPONSE',resp.get('status'),mime,u)
+                try:
+                  body=d.execute_cdp_cmd('Network.getResponseBody',{'requestId':rid})
+                  txt=body.get('body','')
+                  print('BODY',txt[:12000])
+                except Exception as e: print('BODY_ERROR',repr(e))
+              except Exception as e: pass
+
+          def save_pdf_from_urls(s, urls, key):
+            for i,u in enumerate(dict.fromkeys(urls)):
+              try:
+                r=s.get(u,timeout=90,allow_redirects=True)
+                ct=(r.headers.get('content-type') or '').lower()
+                print('FETCH_CANDIDATE',r.status_code,ct,len(r.content),r.url)
+                if r.status_code==200 and (r.content.startswith(b'%PDF') or 'application/pdf' in ct):
+                  p=Path('/tmp/downloads')/f'{key}_{i}.pdf'; p.write_bytes(r.content); print('SAVED_PDF',p,p.stat().st_size)
+              except Exception as e: print('FETCH_ERROR',u,repr(e))
+
+          try:
+            for key,cid,url in PAPERS:
+              print('\n\n########',key,cid,'########')
+              d.get(url); time.sleep(8)
+              print('PAGE',d.title,d.current_url)
+              print('FUNCTION_SOURCE',d.execute_script("return typeof getSpecialPDFUrl==='function' ? getSpecialPDFUrl.toString() : 'MISSING'"))
+              print('OTHER_FUNCTIONS',d.execute_script("return Object.keys(window).filter(k=>/pdf|download/i.test(k)).slice(0,200)"))
+
+              scripts=d.execute_script("return Array.from(document.scripts).map(s=>s.src).filter(Boolean)")
+              print('SCRIPT_COUNT',len(scripts))
+              s=sess_from_driver()
+              for su in scripts:
+                try:
+                  txt=s.get(su,timeout=40).text
+                  if re.search(r'getSpecialPDFUrl|specialPDF|pdfDownload|downloadInfo',txt,re.I):
+                    print('SCRIPT_HIT_URL',su,'LEN',len(txt))
+                    for m in re.finditer(r'.{0,500}(?:getSpecialPDFUrl|specialPDF|pdfDownload|downloadInfo).{0,1000}',txt,re.I|re.S): print('SCRIPT_SNIP',m.group(0)[:4000])
+                except Exception as e: print('SCRIPT_FETCH_ERR',su,repr(e))
+
+              # Directly inspect known same-origin JSON APIs.
+              for ep in [
+                f'/portal/journal/portal/journal/api/paperVersionSwitch/{cid}',
+                f'/portal/journal/portal/journal/api/getChinesDownloadInfoByEnglishPaper?contentId={cid}',
+              ]:
+                try:
+                  rr=s.get(urljoin(url,ep),timeout=40); print('API_DIRECT',rr.status_code,rr.url,rr.headers.get('content-type'),rr.text[:12000])
+                except Exception as e: print('API_DIRECT_ERR',ep,repr(e))
+
+              # Clear logs, invoke the exact onclick function, then inspect popup/network/windows.
+              d.get_log('performance')
+              exact=d.find_elements(By.CSS_SELECTOR,"[onclick^='getSpecialPDFUrl']")
+              print('EXACT_LINKS',len(exact))
+              for el in exact:
+                print('EXACT',el.tag_name,repr(el.text),el.get_attribute('onclick'),el.get_attribute('outerHTML')[:2000])
+              if exact:
+                before=list(d.window_handles)
+                d.execute_script('arguments[0].click()',exact[0]); time.sleep(10)
+                print('WINDOWS_BEFORE_AFTER',before,d.window_handles,'CURRENT',d.current_url)
+                print('BODY_TEXT_AFTER',d.find_element(By.TAG_NAME,'body').text[-10000:])
+                print('POPUP_HTML',d.execute_script("return Array.from(document.querySelectorAll('.pdfDownloadLayer,.pdfbox,.layerEle_box,.list_down_box')).map(x=>x.outerHTML).join('\n---\n')")[:20000])
+                logs=d.get_log('performance'); print_response_bodies(logs)
+                # Gather every network URL and likely URL string in DOM.
+                net=[]
+                for item in logs:
+                  try:
+                    msg=json.loads(item['message'])['message']
+                    if msg['method']=='Network.responseReceived': net.append(msg['params']['response']['url'])
+                  except: pass
+                dom=d.page_source
+                urls=re.findall(r'https?://[^\"\'<>\\s]+',dom)
+                candidates=[u for u in net+urls if re.search(r'pdf|download|file|special',u,re.I)]
+                print('URL_CANDIDATES',json.dumps(candidates[-200:],ensure_ascii=False,indent=2))
+                save_pdf_from_urls(sess_from_driver(),candidates,key)
+              print('DOWNLOAD_DIR',[(str(p),p.stat().st_size) for p in Path('/tmp/downloads').glob('*')])
+          finally:
+            d.quit()
+          PY
+          python /tmp/probe2.py
